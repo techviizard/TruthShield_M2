@@ -11,12 +11,24 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Separator } from '@/components/ui/separator'
 import { motion, AnimatePresence } from 'framer-motion'
 import { toast } from 'sonner'
+import { captureVideoFrames } from '@/lib/video-frames'
 import { ExportButton } from '@/components/export-button'
 import {
   Upload, ImageIcon, Video, ArrowRightLeft, Scan, Shield,
   AlertTriangle, CheckCircle2, XCircle, Eye, FileImage,
-  ArrowRight, Loader2, ZoomIn, Layers, GitCompare,
+  ArrowRight, Loader2, ZoomIn, Layers, GitCompare, RotateCcw,
 } from 'lucide-react'
+
+// ─── Upload rules for Media Compare ──────────────────────────────────────────
+// Images: JPG, PNG, WebP up to 20MB. Videos: MP4, AVI, MOV up to 40MB.
+const MAX_IMAGE_MB = 20
+const MAX_VIDEO_MB = 40
+const IMAGE_EXTS = ['jpg', 'jpeg', 'png', 'webp']
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp']
+const VIDEO_EXTS = ['mp4', 'mov', 'avi']
+const VIDEO_TYPES = ['video/mp4', 'video/quicktime', 'video/x-msvideo', 'video/avi', 'video/mov']
+const ACCEPT_ATTR =
+  '.jpg,.jpeg,.png,.webp,.mp4,.mov,.avi,image/jpeg,image/png,image/webp,video/mp4,video/quicktime,video/x-msvideo'
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -209,7 +221,7 @@ function MediaUploadPanel({
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*,video/*"
+              accept={ACCEPT_ATTR}
               onChange={(e) => {
                 const file = e.target.files?.[0]
                 if (file) onFileSelect(file)
@@ -218,7 +230,8 @@ function MediaUploadPanel({
             />
             <Upload className={`h-8 w-8 mx-auto ${accentText} mb-2 opacity-60`} />
             <p className="text-xs font-medium">Drop media here or click to browse</p>
-            <p className="text-[10px] text-muted-foreground mt-1">Images & videos supported</p>
+            <p className="text-[10px] text-muted-foreground mt-1">Images: JPG, PNG, WebP (max {MAX_IMAGE_MB}MB)</p>
+            <p className="text-[10px] text-muted-foreground">Videos: MP4, AVI, MOV (max {MAX_VIDEO_MB}MB)</p>
           </div>
         )}
 
@@ -297,6 +310,105 @@ function MediaUploadPanel({
   )
 }
 
+// Validates a chosen file and turns it into a panel. Returns null (after showing a message) if it is rejected.
+// Images are shrunk to 800px JPEG. For a video, one frame from the middle of the clip is taken in the
+// browser and that frame is what gets compared (the preview still plays the full video).
+async function prepareMedia(file: File): Promise<MediaPanel | null> {
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
+  const isImage = IMAGE_EXTS.includes(ext) && IMAGE_TYPES.includes(file.type)
+  const isVideo = VIDEO_EXTS.includes(ext) && VIDEO_TYPES.includes(file.type)
+
+  if (!isImage && !isVideo) {
+    toast.error('Unsupported file type', {
+      description: `"${file.name}" is not supported. Images: JPG, PNG, WebP. Videos: MP4, AVI, MOV.`,
+    })
+    return null
+  }
+
+  const maxMB = isImage ? MAX_IMAGE_MB : MAX_VIDEO_MB
+  if (file.size > maxMB * 1024 * 1024) {
+    toast.error(`File too large. Maximum size for ${isImage ? 'images' : 'videos'} is ${maxMB}MB`, {
+      description: `Your file is ${(file.size / (1024 * 1024)).toFixed(1)}MB.`,
+    })
+    return null
+  }
+
+  const today = new Date().toISOString().split('T')[0]
+
+  if (isVideo) {
+    const frames = await captureVideoFrames(file, 1)
+    if (frames.length === 0) {
+      toast.error("This video can't be read by your browser", {
+        description: 'Try an MP4 or MOV (H.264). AVI files often cannot be opened by browsers.',
+      })
+      return null
+    }
+    let dimensions = ''
+    try {
+      const bmp = await createImageBitmap(frames[0])
+      dimensions = `${bmp.width} x ${bmp.height}`
+      bmp.close()
+    } catch {
+      // dimensions are only informational
+    }
+    return {
+      file: new File([frames[0]], `${file.name}-frame.jpg`, { type: 'image/jpeg' }),
+      url: '',
+      previewUrl: URL.createObjectURL(file),
+      type: 'video',
+      trustScore: null,
+      fileName: file.name,
+      fileSize: formatFileSize(file.size),
+      dimensions,
+      dateCreated: today,
+      software: 'Video frame (middle of clip)',
+      gps: 'Not available',
+    }
+  }
+
+  return new Promise<MediaPanel | null>((resolve) => {
+    const img = new window.Image()
+    const src = URL.createObjectURL(file)
+    img.onerror = () => {
+      URL.revokeObjectURL(src)
+      toast.error(`Could not read "${file.name}" as an image.`)
+      resolve(null)
+    }
+    img.onload = () => {
+      const canvas = document.createElement('canvas')
+      const ctx = canvas.getContext('2d')
+      const maxWidth = 800
+      const scale = maxWidth / img.width
+      canvas.width = maxWidth
+      canvas.height = img.height * scale
+      ctx?.drawImage(img, 0, 0, canvas.width, canvas.height)
+      URL.revokeObjectURL(src)
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          toast.error(`Could not process "${file.name}".`)
+          resolve(null)
+          return
+        }
+        const tinyFile = new File([blob], file.name, { type: 'image/jpeg' })
+        resolve({
+          file: tinyFile,
+          url: '',
+          previewUrl: URL.createObjectURL(tinyFile),
+          type: 'image',
+          trustScore: null,
+          fileName: tinyFile.name,
+          fileSize: formatFileSize(tinyFile.size),
+          dimensions: `${canvas.width} x ${Math.round(canvas.height)}`,
+          dateCreated: today,
+          software: 'TruthShield Compressed',
+          gps: 'Not available',
+        })
+      }, 'image/jpeg', 0.7)
+    }
+    img.src = src
+  })
+}
+
 // ─── Main Component ──────────────────────────────────────────────────────────
 
 export function MediaComparisonTab() {
@@ -323,102 +435,29 @@ export function MediaComparisonTab() {
   const rightInputRef = useRef<HTMLInputElement>(null)
 
   
- // Handle Left (Reference) File
-  const handleLeftFile = useCallback((file: File) => {
-    const validTypes = ['image/jpeg', 'image/png', 'image/webp'];
-    
-    if (!validTypes.includes(file.type)) {
-      toast.error('Invalid file type! Please upload JPG, PNG, or WebP only.');
-      return; 
+  // Handle Left (Reference) File
+  const handleLeftFile = useCallback(async (file: File) => {
+    const media = await prepareMedia(file)
+    if (!media) {
+      if (leftInputRef.current) leftInputRef.current.value = ''
+      return
     }
+    setLeftPanel(media)
+    setResult(null)
+    toast.success('Reference media loaded')
+  }, [])
 
-    const img = new window.Image();
-    img.src = URL.createObjectURL(file);
-    
-    img.onload = () => {
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      
-      const maxWidth = 800;
-      const scale = maxWidth / img.width;
-      canvas.width = maxWidth;
-      canvas.height = img.height * scale;
-      
-      ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
-      
-      canvas.toBlob((blob) => {
-        if (blob) {
-          const tinyFile = new File([blob], file.name, { type: 'image/jpeg' });
-          const url = URL.createObjectURL(tinyFile);
-          
-          setLeftPanel({
-            file: tinyFile,
-            url: '',
-            previewUrl: url,
-            type: 'image',
-            trustScore: null,
-            fileName: tinyFile.name,
-            fileSize: formatFileSize(tinyFile.size),
-            dimensions: `${canvas.width} x ${Math.round(canvas.height)}`, // Dynamically sets real dimensions!
-            dateCreated: new Date().toISOString().split('T')[0],
-            software: 'TruthShield Compressed',
-            gps: 'Not available'
-          });
-          
-          setResult(null);
-          toast.success('Reference media loaded');
-        }
-      }, 'image/jpeg', 0.7); 
-    };
-  }, []);
-
-  const handleRightFile = useCallback((file: File) => {
-    const validTypes = ['image/jpeg', 'image/png', 'image/webp'];
-    
-    if (!validTypes.includes(file.type)) {
-      toast.error('Invalid file type! Please upload JPG, PNG, or WebP only.');
-      return; 
+  // Handle Right (Suspect) File
+  const handleRightFile = useCallback(async (file: File) => {
+    const media = await prepareMedia(file)
+    if (!media) {
+      if (rightInputRef.current) rightInputRef.current.value = ''
+      return
     }
-
-    const img = new window.Image();
-    img.src = URL.createObjectURL(file);
-    
-    img.onload = () => {
-      const canvas = document.createElement('canvas');
-      const ctx = canvas.getContext('2d');
-      
-      const maxWidth = 800;
-      const scale = maxWidth / img.width;
-      canvas.width = maxWidth;
-      canvas.height = img.height * scale;
-      
-      ctx?.drawImage(img, 0, 0, canvas.width, canvas.height);
-      
-      canvas.toBlob((blob) => {
-        if (blob) {
-          const tinyFile = new File([blob], file.name, { type: 'image/jpeg' });
-          const url = URL.createObjectURL(tinyFile);
-          
-          setRightPanel({
-            file: tinyFile,
-            url: '',
-            previewUrl: url,
-            type: 'image',
-            trustScore: null,
-            fileName: tinyFile.name,
-            fileSize: formatFileSize(tinyFile.size),
-            dimensions: `${canvas.width} x ${Math.round(canvas.height)}`, // Dynamically sets real dimensions!
-            dateCreated: new Date().toISOString().split('T')[0],
-            software: 'TruthShield Compressed',
-            gps: 'Not available'
-          });
-          
-          setResult(null);
-          toast.success('Suspect media loaded');
-        }
-      }, 'image/jpeg', 0.7); 
-    };
-  }, []);
+    setRightPanel(media)
+    setResult(null)
+    toast.success('Suspect media loaded')
+  }, [])
 
   // Drag handlers
   const makeDragHandlers = (setDragging: (v: boolean) => void, handler: (file: File) => void) => ({
@@ -516,6 +555,31 @@ setRightPanel(prev => ({ ...prev, trustScore: overall }));
 
   const canCompare = leftPanel.previewUrl && rightPanel.previewUrl
 
+  // Clear both panels, the result and any error so a new comparison can start.
+  const handleReset = () => {
+    for (const url of [leftPanel.previewUrl, rightPanel.previewUrl]) {
+      if (url && url.startsWith('blob:')) URL.revokeObjectURL(url)
+    }
+    const empty: MediaPanel = {
+      file: null, url: '', previewUrl: null, type: null, trustScore: null,
+      fileName: '', fileSize: '', dimensions: '', dateCreated: '', software: '', gps: '',
+    }
+    setLeftPanel(empty)
+    setRightPanel(empty)
+    setResult(null)
+    setCompareError(null)
+    setProgress(0)
+    setProgressLabel('')
+    setLeftDragging(false)
+    setRightDragging(false)
+    setComparisonMode('sideBySide')
+    setSliderPos(50)
+    // Without this, picking the same file again would not trigger onChange.
+    if (leftInputRef.current) leftInputRef.current.value = ''
+    if (rightInputRef.current) rightInputRef.current.value = ''
+    toast.success('Cleared - ready for a new comparison')
+  }
+
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -544,6 +608,12 @@ setRightPanel(prev => ({ ...prev, trustScore: overall }));
                     filename={`truthshield-comparison-${Date.now()}`}
                     size="sm"
                   />
+                )}
+                {(leftPanel.previewUrl || rightPanel.previewUrl || result || compareError) && (
+                  <Button variant="outline" onClick={handleReset} disabled={analyzing}>
+                    <RotateCcw className="h-4 w-4 mr-2" />
+                    Reset
+                  </Button>
                 )}
                 <Button
                   onClick={handleCompare}

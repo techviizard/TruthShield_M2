@@ -306,57 +306,115 @@ export async function edgeDensity(input: Buffer): Promise<{ edgePct: number; aiS
 }
 
 /**
- * Pixel-level diff between two images (for Media Compare).
- * Resizes both to common dimensions, computes per-pixel RGB delta.
+ * Improved pixel-level image comparison.
+ * Normalizes colour channels and orientation before comparison.
  */
 export async function pixelDiff(a: Buffer, b: Buffer): Promise<{
   meanDelta: number
   diffRegions: { x: number; y: number; w: number; h: number; intensity: number }[]
-  diffOverlay: string  // PNG data URL
+  diffOverlay: string
   similarityPct: number
 }> {
-  const W = 256, H = 256
-  const [ra, rb] = await Promise.all([
-    sharp(a).removeAlpha().resize(W, H, { fit: 'fill' }).raw().toBuffer(),
-    sharp(b).removeAlpha().resize(W, H, { fit: 'fill' }).raw().toBuffer(),
+  const W = 256
+  const H = 256
+
+  const normalize = async (input: Buffer) => {
+    const { data, info } = await sharp(input)
+      .rotate()
+      .toColourspace('srgb')
+      .removeAlpha()
+      .resize(W, H, {
+        fit: 'contain',
+        background: { r: 0, g: 0, b: 0 },
+      })
+      .raw()
+      .toBuffer({ resolveWithObject: true })
+
+    return { data, channels: info.channels }
+  }
+
+  const [imgA, imgB] = await Promise.all([
+    normalize(a),
+    normalize(b),
   ])
+
   const diff = Buffer.alloc(W * H * 3)
   let total = 0
-  for (let i = 0; i < ra.length; i++) {
-    const d = Math.abs(ra[i] - rb[i])
-    diff[i] = Math.min(255, d * 4)
-    total += d
-  }
-  const meanDelta = total / ra.length
 
-  // Region detection - bucket diff into 8x8 grid, flag tiles with mean > threshold
+  const getChannel = (
+    data: Buffer,
+    channels: number,
+    pixel: number,
+    channel: number
+  ) => {
+    const index = pixel * channels
+    return data[index + (channels === 1 ? 0 : channel)]
+  }
+
+  for (let p = 0; p < W * H; p++) {
+    const i = p * 3
+
+    for (let c = 0; c < 3; c++) {
+      const va = getChannel(imgA.data, imgA.channels, p, c)
+      const vb = getChannel(imgB.data, imgB.channels, p, c)
+
+      const delta = Math.abs(va - vb)
+
+      total += delta
+      diff[i + c] = Math.min(255, delta * 4)
+    }
+  }
+
+  const meanDelta = total / (W * H * 3)
+
+  // Detect changed image regions.
   const G = 8
-  const tileW = W / G, tileH = H / G
-  const regions: { x: number; y: number; w: number; h: number; intensity: number }[] = []
+  const tileW = W / G
+  const tileH = H / G
+
+  const regions: {
+    x: number
+    y: number
+    w: number
+    h: number
+    intensity: number
+  }[] = []
+
   for (let gy = 0; gy < G; gy++) {
     for (let gx = 0; gx < G; gx++) {
-      let tSum = 0, n = 0
+      let sum = 0
+      let count = 0
+
       for (let y = gy * tileH; y < (gy + 1) * tileH; y++) {
         for (let x = gx * tileW; x < (gx + 1) * tileW; x++) {
-          const idx = (y * W + x) * 3
-          tSum += diff[idx] + diff[idx + 1] + diff[idx + 2]
-          n += 3
+          const i = (y * W + x) * 3
+
+          sum += diff[i] + diff[i + 1] + diff[i + 2]
+          count += 3
         }
       }
-      const m = tSum / n
-      if (m > 24) {
+
+      const average = count ? sum / count : 0
+
+      if (average > 24) {
         regions.push({
           x: gx * tileW,
           y: gy * tileH,
           w: tileW,
           h: tileH,
-          intensity: Math.round(m),
+          intensity: Math.round(average),
         })
       }
     }
   }
 
-  const overlay = await sharp(diff, { raw: { width: W, height: H, channels: 3 } })
+  const overlay = await sharp(diff, {
+    raw: {
+      width: W,
+      height: H,
+      channels: 3,
+    },
+  })
     .png()
     .toBuffer()
 
@@ -364,6 +422,10 @@ export async function pixelDiff(a: Buffer, b: Buffer): Promise<{
     meanDelta: Math.round(meanDelta * 10) / 10,
     diffRegions: regions,
     diffOverlay: `data:image/png;base64,${overlay.toString('base64')}`,
-    similarityPct: Math.max(0, Math.round((1 - meanDelta / 255) * 100)),
+    similarityPct: Math.max(
+      0,
+      Math.round((1 - meanDelta / 255) * 100)
+    ),
   }
 }
+ 
