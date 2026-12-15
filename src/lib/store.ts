@@ -5,6 +5,7 @@ import { scoreText } from '@/lib/engines/text-heuristics'
 // Static import is safe: the module touches IndexedDB only inside its functions.
 import { enqueue } from '@/lib/offline-queue'
 import { decodeToWav } from '@/lib/audio-decode'
+import { captureVideoFrames, appendFramesToForm } from '@/lib/video-frames'
 
 export type TabId = 'dashboard' | 'text' | 'image' | 'video' | 'factcheck' | 'investigations' | 'alerts' | 'watchlist' | 'community' | 'settings' | 'history' | 'reverseSearch' | 'chat' | 'batch' | 'auditLog' | 'comparison' | 'browserExtension' | 'modelMetrics' | 'apiDocs' | 'networkAnalysis' | 'campaignDetection' | 'ocrScanner' | 'audioDeepfake' | 'sourceCredibility' | 'liveThreatFeed' | 'educationResources' | 'workflowAutomation' | 'systemHealth' | 'dataVisualization' | 'reportGenerator'
 
@@ -830,24 +831,78 @@ export const useAppStore = create<AppState>((set, get) => ({
 
       // API returns { success, reportId, analysis: {...}, processingTime }
       // Transform to ImageAnalysisResult shape
-      const analysis = data.analysis || data
-      const details = analysis.details || {}
+     const analysis = data.analysis || data
+      const details = (analysis.details || {}) as Record<string, unknown>
       const rawFlags: string[] = Array.isArray(analysis.flags) ? analysis.flags : []
+      const forensicsObj = details.forensics as Record<string, unknown> | undefined
 
-      const manipulationIndicators = rawFlags.map((f: string) => ({
-        type: f.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()),
-        // Use the model's real confidence (0-1 → 0-100). No random jitter - this is a verification product.
-        confidence: Math.round(
-          typeof analysis.confidence === 'number'
-            ? analysis.confidence <= 1
-              ? analysis.confidence * 100
-              : analysis.confidence
-            : 50
-        ),
-        description:
-          f.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase()) +
-          ' detected in analysis',
-      }))
+      const aiProb =
+        typeof details.aiGenerationProbability === 'number'
+          ? Math.round(details.aiGenerationProbability)
+          : typeof analysis.trustScore === 'number'
+            ? 100 - analysis.trustScore
+            : 0
+
+      const deepfakeProb =
+        typeof details.deepfakeProbability === 'number'
+          ? Math.round(details.deepfakeProbability)
+          : 0
+
+      const detectedGenerator = details.detectedGenerator as
+        | { name?: string; confidence?: number }
+        | null
+        | undefined
+
+      const manipulationIndicators: {
+        type: string
+        confidence: number
+        description: string
+      }[] = [
+        {
+          type: 'AI Pixel Patterns',
+          confidence: aiProb,
+          description: `Sightengine AI-generation likelihood: ${aiProb}%`,
+        },
+        {
+          type: 'Deepfake Facial Signals',
+          confidence: deepfakeProb,
+          description: `Deepfake manipulation likelihood: ${deepfakeProb}%`,
+        },
+      ]
+
+      if (detectedGenerator?.name) {
+        const genConf =
+          typeof detectedGenerator.confidence === 'number'
+            ? Math.round(detectedGenerator.confidence)
+            : aiProb
+        manipulationIndicators.push({
+          type: `Source Generator: ${detectedGenerator.name}`,
+          confidence: genConf,
+          description: `Attributed to ${detectedGenerator.name} (${genConf}% confidence)`,
+        })
+      }
+
+      for (const f of rawFlags) {
+        if (f === 'ai_generated' || f === 'face_manipulation' || f.startsWith('generator:')) {
+          continue
+        }
+        const label = f.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase())
+        const flagScore =
+          f === 'compression_artifact' && typeof forensicsObj?.manipulationScore === 'number'
+            ? Math.round(forensicsObj.manipulationScore)
+            : Math.round(
+                typeof analysis.confidence === 'number'
+                  ? analysis.confidence <= 1
+                    ? analysis.confidence * 100
+                    : analysis.confidence
+                  : 50
+              )
+        manipulationIndicators.push({
+          type: label,
+          confidence: flagScore,
+          description: `${label} detected in analysis`,
+        })
+      }
 
       const metadata = details.metadataAnalysis as Record<string, unknown> | undefined
       const metaAnomalies: string[] = Array.isArray(metadata?.anomalies)
@@ -869,11 +924,44 @@ export const useAppStore = create<AppState>((set, get) => ({
         { field: 'Image Dimensions', value: 'Analyzed', status: 'clean' as const },
       ]
 
-      const forensicFindings: string[] = Array.isArray(details.manipulationIndicators)
-        ? (details.manipulationIndicators as string[]).map(String)
-        : rawFlags.map(
-            (f: string) => `${f.replace(/_/g, ' ')} analysis indicates potential issues`
-          )
+      const forensicFindings: string[] = []
+      if (typeof analysis.explanation === 'string' && analysis.explanation.trim()) {
+        forensicFindings.push(analysis.explanation.trim())
+      }
+
+      if (detectedGenerator?.name) {
+        const genConf =
+          typeof detectedGenerator.confidence === 'number'
+            ? Math.round(detectedGenerator.confidence)
+            : aiProb
+        forensicFindings.push(
+          `AI Generator Attribution: ${detectedGenerator.name} (${genConf}% confidence)`
+        )
+      }
+
+      const rawFindings = details.forensicFindings as Record<string, unknown> | undefined
+      if (rawFindings && typeof rawFindings === 'object' && !Array.isArray(rawFindings)) {
+        const labels: Record<string, string> = {
+          lightingConsistency: 'Lighting Consistency',
+          noisePatternAnalysis: 'Noise Pattern Analysis',
+          edgeAnalysis: 'Edge Analysis',
+          textureConsistency: 'Texture Consistency',
+        }
+        for (const [key, val] of Object.entries(rawFindings)) {
+          if (typeof val === 'string' && val.trim()) {
+            forensicFindings.push(`${labels[key] || key}: ${val.replace(/_/g, ' ')}`)
+          }
+        }
+      }
+
+      if (Array.isArray(details.manipulationIndicators)) {
+        for (const item of details.manipulationIndicators) {
+          const text = String(item).trim()
+          if (text && !forensicFindings.includes(text)) {
+            forensicFindings.push(text)
+          }
+        }
+      }
 
       set({
         imageResult: {
@@ -890,9 +978,15 @@ export const useAppStore = create<AppState>((set, get) => ({
           recommendations: Array.isArray(analysis.recommendations)
             ? analysis.recommendations.map(String)
             : [],
-          forensics: details.forensics,
-          provenance: details.provenance,
-          detectorBreakdown: details.detectorBreakdown,
+          forensics:
+            details.forensics && typeof details.forensics === 'object' && !Array.isArray(details.forensics)
+              ? (details.forensics as ImageForensicsDetail)
+              : undefined,
+          provenance:
+            details.provenance && typeof details.provenance === 'object' && !Array.isArray(details.provenance)
+              ? (details.provenance as ProvenanceDetail)
+              : undefined,
+          detectorBreakdown: details.detectorBreakdown as ImageAnalysisResult['detectorBreakdown'],
           previewUrl: URL.createObjectURL(file),
         },
       })
@@ -955,6 +1049,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (file) {
         const formData = new FormData()
         formData.append('video', file)
+        try {
+          appendFramesToForm(formData, await captureVideoFrames(file))
+        } catch {}
         res = await fetch('/api/analyze/video', { method: 'POST', body: formData })
       } else {
         res = await fetch('/api/analyze/video', {

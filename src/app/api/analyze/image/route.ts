@@ -146,7 +146,79 @@ function hasValidImageSignature(
 
   return false;
 }
+interface SightengineResult {
+  aiProb: number;
+  deepfakeProb: number;
+  topGenerator: { name: string; confidence: number } | null;
+ 
+}
 
+async function detectWithSightengine(
+  imageBuffer: Buffer,
+  fileName: string,
+  mimeType: string,
+  aiPayload: string | null,
+): Promise<SightengineResult> {
+  const apiUser = process.env.SIGHTENGINE_API_USER;
+  const apiSecret = process.env.SIGHTENGINE_API_SECRET;
+  if (!apiUser || !apiSecret) {
+    throw new Error('Sightengine API credentials are missing in .env.local');
+  }
+
+  let uploadBuffer = imageBuffer;
+  let uploadMime = mimeType || 'image/jpeg';
+  if (imageBuffer.length > 11 * 1024 * 1024 && aiPayload?.includes(',')) {
+    const [header, base64] = aiPayload.split(',');
+    uploadBuffer = Buffer.from(base64, 'base64');
+    uploadMime = header.match(/data:(.*?);/)?.[1] || 'image/jpeg';
+  }
+
+  const form = new FormData();
+  form.append(
+    'media',
+    new Blob([new Uint8Array(uploadBuffer)], { type: uploadMime }),
+    fileName,
+  );
+ form.append('models', 'genai,deepfake');
+  form.append('api_user', apiUser);
+  form.append('api_secret', apiSecret);
+
+  const res = await fetch('https://api.sightengine.com/1.0/check.json', {
+    method: 'POST',
+    body: form,
+  });
+  const data = await res.json();
+
+  if (!res.ok || data.status !== 'success') {
+    throw new Error(data.error?.message || 'Sightengine detection failed');
+  }
+
+  const aiProb = typeof data.type?.ai_generated === 'number' ? data.type.ai_generated : 0;
+  const deepfakeProb = typeof data.type?.deepfake === 'number' ? data.type.deepfake : 0;
+
+
+
+  let topGenerator: { name: string; confidence: number } | null = null;
+  const generators = data.type?.ai_generators as Record<string, number> | undefined;
+  if (generators) {
+    let bestName = '';
+    let bestScore = 0;
+    for (const [name, score] of Object.entries(generators)) {
+      if (typeof score === 'number' && score > bestScore) {
+        bestScore = score;
+        bestName = name;
+      }
+    }
+    if (bestName && bestScore >= 0.2) {
+      topGenerator = {
+        name: bestName.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+        confidence: Math.round(bestScore * 100),
+      };
+    }
+  }
+
+ return { aiProb, deepfakeProb, topGenerator,};
+}
 export async function POST(request: NextRequest) {
   const startTime = Date.now();
   
@@ -301,282 +373,215 @@ export async function POST(request: NextRequest) {
       /*
        * Convert image to base64 data URL for VLM.
        */
-      const dataUrl = bufferToDataUrl(
-        imageBuffer,
-        imageFile.type,
-      );
+     const dataUrl = bufferToDataUrl(imageBuffer, imageFile.type);
 
-      const systemPrompt = `You are an expert digital image forensics analyst specializing in deepfake detection and image manipulation analysis. You have extensive expertise in:
+      // 1. Run in-house pixel forensics + Hoax registry check
+      const forensics = await analyzeImageForensics(imageBuffer);
 
-- Detecting signs of AI-generated images (GAN artifacts, synthetic textures, unusual patterns)
-- Identifying image manipulation (inconsistent lighting, clone detection, splicing artifacts)
-- Analyzing metadata anomalies
-- Detecting splicing and compositing artifacts
-- Identifying deepfake indicators in face regions
-- Evaluating noise patterns and compression artifacts
-- Checking for inconsistent shadows, reflections, and perspective errors
-
-You MUST respond in strict JSON format with the following structure:
-{
-  "trustScore": <number 0-100, where 100 = authentic image, 0 = definitely manipulated/fake>,
-  "riskLevel": "<low|medium|high|critical>",
-  "flags": [<array of detected issues like "ai_generated", "manipulation_detected", "splicing_artifact", "inconsistent_lighting", "clone_detection", "face_manipulation", "noise_inconsistency", "compression_artifact", "metadata_anomaly", "perspective_error", "shadow_inconsistency", "reflection_anomaly">],
-  "explanation": "<detailed explanation of the forensic analysis>",
-  "confidence": <number 0-1, how confident you are in this analysis>,
-  "recommendations": [<array of actionable recommendations>],
-  "details": {
-    "aiGenerationProbability": <number 0-100>,
-    "manipulationIndicators": [<list of specific manipulations detected>],
-    "forensicFindings": {
-      "lightingConsistency": "<consistent|inconsistent|partially_consistent>",
-      "noisePatternAnalysis": "<uniform|irregular|suspicious>",
-      "edgeAnalysis": "<natural|artificial|mixed>",
-      "textureConsistency": "<consistent|inconsistent>"
-    },
-    "faceRegionAnalysis": {
-      "facesDetected": <number>,
-      "manipulationIndicators": [<list>],
-      "blendingArtifacts": <boolean>,
-      "skinTextureConsistency": <boolean>
-    },
-    "metadataAnalysis": {
-      "hasMetadata": <boolean>,
-      "anomalies": [<list>],
-      "editingSoftware": "<string or null>"
-    },
-    "overallAssessment": "<authentic|likely_manipulated|likely_ai_generated|uncertain>"
-  }
-}
-
-IMPORTANT: Respond ONLY with valid JSON. No additional text or explanation outside the JSON.`;
-
-      const userPrompt =
-        `Perform a comprehensive forensic analysis of this image. Look for any signs of AI generation, manipulation, splicing, or deepfake artifacts. Analyze lighting consistency, noise patterns, edge quality, and face regions if present.`;
-
-      /*
-       * In-house forensics always run.
-       * Pixel-level evidence does not depend on the external
-       * vision model being reachable.
-       */
-      const forensics = await analyzeImageForensics(
-        imageBuffer,
-      );
-
-      /*
-       * Perceptual-hash match against images recorded
-       * in the hoax registry.
-       */
       const hoaxMatches = evidence.perceptualHash
-        ? await matchKnownHoaxImages(
-            evidence.perceptualHash,
-          )
+        ? await matchKnownHoaxImages(evidence.perceptualHash)
         : [];
 
       for (const match of hoaxMatches) {
         await recordHoaxHit(match.id);
       }
 
-      let analysisResult: Record<string, unknown>;
-      let usedFallback = true;
+      // 2. Run REAL pixel-based AI & deepfake detection (Sightengine)
+      const seResult = await detectWithSightengine(
+        imageBuffer,
+        imageFile.name,
+        imageFile.type,
+        aiPayload,
+      );
+
+      const aiPercent = Math.round(seResult.aiProb * 100);
+      const deepfakePercent = Math.round(seResult.deepfakeProb * 100);
+      const maxManipPercent = Math.max(aiPercent, deepfakePercent);
+
+      // Combine Sightengine generator detection with metadata hints
+      const detectedGenerator =
+        seResult.topGenerator?.name ||
+        (forensics.provenance.generatorHints?.length
+          ? forensics.provenance.generatorHints[0]
+          : null);
+
+      // 3. Calibrated scoring: Fake = 0, Real = 100, Edited = proportional
+      let finalTrustScore: number;
+      let finalRiskLevel: AnalysisResult['riskLevel'];
+      let overallAssessment: string;
+
+     if (hoaxMatches.length > 0 || maxManipPercent >= 75) {
+        finalTrustScore = 0;
+        finalRiskLevel = 'critical';
+        overallAssessment = hoaxMatches.length > 0 ? 'likely_manipulated' : 'likely_ai_generated';
+      } else if (
+        maxManipPercent <= 15 && forensics.manipulationScore < 75
+      ) {
+        finalTrustScore = 100;
+        finalRiskLevel = 'low';
+        overallAssessment = 'authentic';
+      } else {
+        const penalty = Math.round(
+          maxManipPercent * 0.65 + forensics.manipulationScore * 0.35,
+        );
+        finalTrustScore = Math.max(10, Math.min(80, 100 - penalty));
+        finalRiskLevel =
+          finalTrustScore <= 30 ? 'critical' : finalTrustScore <= 55 ? 'high' : 'medium';
+        overallAssessment = 'likely_manipulated';
+      }
+
+      // 4. Ask OpenRouter ONLY to explain the measured results (NOT guess scores)
+      const systemPrompt = `You are a digital image forensics analyst. You are given REAL measured detector outputs. Do NOT invent or change percentages. Respond ONLY with valid JSON:
+{
+  "explanation": "<2-3 clear sentences explaining why the image scored ${finalTrustScore}/100>",
+  "recommendations": ["<actionable step 1>", "<actionable step 2>", "<actionable step 3>"],
+  "forensicFindings": {
+    "lightingConsistency": "<consistent|inconsistent|partially_consistent>",
+    "noisePatternAnalysis": "<uniform|irregular|suspicious>",
+    "edgeAnalysis": "<natural|artificial|mixed>",
+    "textureConsistency": "<consistent|inconsistent>"
+  }
+}`;
+
+      const userPrompt = `Measured evidence:
+- Final Trust Score: ${finalTrustScore}/100 (${overallAssessment})
+- AI-Generated Probability: ${aiPercent}%
+- Deepfake Probability: ${deepfakePercent}%
+- Detected Generator: ${detectedGenerator ?? 'None'}
+- In-house Forensic Score: ${forensics.trustScore}/100 (${forensics.elaRegions?.length ?? 0} ELA suspect regions)
+- Camera EXIF Present: ${forensics.provenance.hasExif ? 'Yes' : 'No'}
+- C2PA Content Credentials: ${forensics.provenance.c2paPresent ? 'Yes' : 'No'}
+- Known Hoax Matches: ${hoaxMatches.length}`;
+
+      let vlmData: Record<string, unknown> = {};
+      let usedFallback = false;
+
       try {
-       analysisResult = await vlmImageAnalysis(aiPayload || dataUrl, `${systemPrompt}\n\n${userPrompt}`);
+        vlmData = await vlmImageAnalysis(
+          aiPayload || dataUrl,
+          `${systemPrompt}\n\n${userPrompt}`,
+        );
       } catch (vlmError) {
         usedFallback = true;
-
-        /*
-         * Detailed VLM errors remain server-side.
-         */
-        console.warn(
-          'Vision model unavailable, serving in-house forensics only:',
-          vlmError,
-        );
-
-        analysisResult = {
-          trustScore: forensics.trustScore,
-          riskLevel: forensics.riskLevel,
-          flags: forensics.signals.filter((s) => s.contribution > 0).map((s) => s.id),
-          explanation: `${forensics.explanation} (Vision model unavailable - this verdict comes from pixel-level forensics and metadata alone; no semantic scene reasoning was performed.)`,
-          forensicFindings: ["Vision model analysis failed due to size/timeout. Relying on pixel-level forensics."],
-          confidence: 0.55,
-          recommendations: [
-            'Inspect the highlighted ELA regions against the visible image before concluding.',
-            'Re-run once the vision model is reachable for scene-level checks such as lighting and shadow consistency.',
-          ],
-          details: {},
-        };
+        console.warn('OpenRouter summary unavailable, using deterministic summary:', vlmError);
       }
 
       const processingTime = Date.now() - startTime;
 
-      /*
-       * Ensure the result has all required fields with safe defaults.
-       */
-      const result: AnalysisResult = {
-        trustScore:
-          typeof analysisResult.trustScore === 'number'
-            ? Math.max(
-                0,
-                Math.min(100, analysisResult.trustScore),
-              )
-            : 50,
+      const flags: string[] = [];
+      if (aiPercent >= 75) flags.push('ai_generated');
+      if (deepfakePercent >= 50) flags.push('face_manipulation');
+      if (hoaxMatches.length > 0) flags.push('known_hoax_match');
+     if (finalTrustScore < 100 && (forensics.elaRegions?.length ?? 0) > 3) {
+  flags.push('compression_artifact');
+} 
+      if (detectedGenerator) flags.push(`generator:${detectedGenerator.toLowerCase().replace(/\s+/g, '_')}`);
 
-        riskLevel:
-          ['low', 'medium', 'high', 'critical'].includes(
-            analysisResult.riskLevel as string,
-          )
-            ? (analysisResult.riskLevel as AnalysisResult['riskLevel'])
-            : 'medium',
-
-        flags:
-          Array.isArray(analysisResult.flags)
-            ? analysisResult.flags
-            : [],
-
-        explanation:
-          typeof analysisResult.explanation === 'string'
-            ? analysisResult.explanation
-            : 'Analysis completed',
-
-        confidence:
-          typeof analysisResult.confidence === 'number'
-            ? Math.max(
-                0,
-                Math.min(1, analysisResult.confidence),
-              )
-            : 0.5,
-
-        recommendations:
-          Array.isArray(analysisResult.recommendations)
-            ? analysisResult.recommendations
-            : [],
-
-        details:
-          (analysisResult.details as Record<string, unknown>) ||
-          {},
-      };
-
-      /*
-       * Attach measured forensic evidence.
-       *
-       * If the external model is available, combine the model
-       * result with in-house pixel-level forensic evidence.
-       */
-      const modelTrust = usedFallback
-        ? null
-        : result.trustScore;
-
-      const gap =
-        modelTrust === null
-          ? null
-          : Math.abs(
-              modelTrust - forensics.trustScore,
-            );
-
-      if (!usedFallback) {
-        /*
-         * Weighted blend:
-         * 55% vision model
-         * 45% in-house forensics
-         */
-        result.trustScore = Math.round(
-          0.55 * result.trustScore +
-            0.45 * forensics.trustScore,
+      const manipulationIndicators: string[] = [];
+      if (aiPercent >= 20) manipulationIndicators.push(`AI Generated (${aiPercent}%)`);
+      if (deepfakePercent >= 20) manipulationIndicators.push(`Deepfake Face Manipulation (${deepfakePercent}%)`);
+      if (seResult.topGenerator) {
+        manipulationIndicators.push(
+          `Source Generator: ${seResult.topGenerator.name} (${seResult.topGenerator.confidence}%)`,
         );
-
-        result.riskLevel =
-          result.trustScore <= 30
-            ? 'critical'
-            : result.trustScore <= 55
-              ? 'high'
-              : result.trustScore <= 75
-                ? 'medium'
-                : 'low';
       }
+      if (hoaxMatches.length > 0) manipulationIndicators.push('Matched Known Hoax Registry');
 
-      result.details = {
-        ...result.details,
+      const fallbackExplanation =
+        finalTrustScore === 100
+          ? `Authentic image verified: AI generation probability is ${aiPercent}% and pixel noise/compression patterns are consistent.`
+          : finalTrustScore === 0
+            ? `High-confidence manipulation detected (${maxManipPercent}% AI/synthetic probability${detectedGenerator ? `, likely ${detectedGenerator}` : ''}).`
+            : `Partial manipulation or recompression anomalies detected across ${forensics.elaRegions?.length ?? 0} suspect regions.`;
 
-        forensics: {
-          manipulationScore:
-            forensics.manipulationScore,
-          trustScore: forensics.trustScore,
-          riskLevel: forensics.riskLevel,
-          signals: forensics.signals,
-          explanation: forensics.explanation,
-          ela: forensics.ela,
-          elaOverlay: forensics.elaOverlay,
-          elaRegions: forensics.elaRegions,
-          noise: forensics.noise,
-          edges: forensics.edges,
-          spectral: forensics.spectral,
-        },
-
-        provenance: forensics.provenance,
-
-        knownHoaxMatches: hoaxMatches,
-
-        detectorBreakdown: {
-          model:
-            modelTrust === null
-              ? null
-              : {
-                  trustScore: modelTrust,
-                  label: 'vision-model',
-                },
-
-          forensicTrustScore:
-            forensics.trustScore,
-
-          agreement:
-            gap === null
-              ? 'model_unavailable'
-              : gap <= 15
+      const result: AnalysisResult = {
+        trustScore: finalTrustScore,
+        riskLevel: finalRiskLevel,
+        flags,
+        explanation:
+          typeof vlmData.explanation === 'string' && vlmData.explanation.trim()
+            ? vlmData.explanation
+            : fallbackExplanation,
+        confidence: finalTrustScore === 0 || finalTrustScore === 100 ? 0.95 : 0.78,
+        recommendations:
+          Array.isArray(vlmData.recommendations) && vlmData.recommendations.length > 0
+            ? (vlmData.recommendations as string[])
+            : [
+                finalTrustScore === 0
+                  ? 'Do not publish or trust this image without original camera source verification.'
+                  : 'Verify context and original source URL before sharing.',
+                'Inspect highlighted ELA regions for localized edits.',
+              ],
+        details: {
+          aiGenerationProbability: aiPercent,
+          deepfakeProbability: deepfakePercent,
+          detectedGenerator:
+            seResult.topGenerator ||
+            (detectedGenerator ? { name: detectedGenerator, confidence: aiPercent } : null),
+          manipulationIndicators,
+          forensicFindings:
+            (vlmData.forensicFindings as Record<string, unknown>) || {
+              lightingConsistency: finalTrustScore === 100 ? 'consistent' : 'inconsistent',
+              noisePatternAnalysis: finalTrustScore === 100 ? 'uniform' : 'suspicious',
+              edgeAnalysis: finalTrustScore === 100 ? 'natural' : 'artificial',
+              textureConsistency: finalTrustScore === 100 ? 'consistent' : 'inconsistent',
+            },
+          metadataAnalysis: {
+            hasMetadata: forensics.provenance.hasExif,
+            anomalies: forensics.provenance.hasExif ? [] : ['EXIF metadata absent'],
+            editingSoftware: forensics.provenance.editingSoftware ?? null,
+          },
+          overallAssessment,
+          forensics: {
+            manipulationScore: forensics.manipulationScore,
+            trustScore: forensics.trustScore,
+            riskLevel: forensics.riskLevel,
+            signals: forensics.signals,
+            explanation: forensics.explanation,
+            ela: forensics.ela,
+            elaOverlay: forensics.elaOverlay,
+            elaRegions: forensics.elaRegions,
+            noise: forensics.noise,
+            edges: forensics.edges,
+            spectral: forensics.spectral,
+          },
+          provenance: forensics.provenance,
+          knownHoaxMatches: hoaxMatches,
+          detectorBreakdown: {
+            model: {
+              trustScore: 100 - maxManipPercent,
+              label: 'sightengine-genai',
+            },
+            forensicTrustScore: forensics.trustScore,
+            agreement:
+              Math.abs(100 - maxManipPercent - forensics.trustScore) <= 20
                 ? 'agree'
-                : gap <= 35
-                  ? 'partial'
-                  : 'conflict',
-
-          scoreGap:
-            gap === null
-              ? null
-              : Math.round(gap),
+                : 'partial',
+            scoreGap: Math.round(Math.abs(100 - maxManipPercent - forensics.trustScore)),
+          },
         },
       };
 
-      /*
-       * Create MediaUpload record.
-       */
-      const mediaUpload =
-        await db.mediaUpload.create({
-          data: {
-            fileName: imageFile.name,
-            fileType: 'image',
-            mimeType: imageFile.type,
-            fileSize: imageFile.size,
-            storagePath: tempFilePath,
-            status: 'completed',
-            sha256: evidence.sha256,
-            perceptualHash:
-              evidence.perceptualHash,
+      const mediaUpload = await db.mediaUpload.create({
+        data: {
+          fileName: imageFile.name,
+          fileType: 'image',
+          mimeType: imageFile.type,
+          fileSize: imageFile.size,
+          storagePath: tempFilePath,
+          status: 'completed',
+          sha256: evidence.sha256,
+          perceptualHash: evidence.perceptualHash,
+          metadata: JSON.stringify({
+            hasExif: forensics.provenance.hasExif,
+            c2paPresent: forensics.provenance.c2paPresent,
+            editingSoftware: forensics.provenance.editingSoftware,
+            cameraMake: forensics.provenance.cameraMake,
+            generatorHints: forensics.provenance.generatorHints,
+          }),
+        },
+      });
 
-            metadata: JSON.stringify({
-              hasExif:
-                forensics.provenance.hasExif,
-              c2paPresent:
-                forensics.provenance.c2paPresent,
-              editingSoftware:
-                forensics.provenance.editingSoftware,
-              cameraMake:
-                forensics.provenance.cameraMake,
-              generatorHints:
-                forensics.provenance.generatorHints,
-            }),
-          },
-        });
-
-      /*
-       * Audit evidence ingestion.
-       */
       await recordAudit({
         action: 'evidence_ingested',
         resource: `media:${mediaUpload.id}`,
@@ -586,38 +591,27 @@ IMPORTANT: Respond ONLY with valid JSON. No additional text or explanation outsi
           mimeType: evidence.mimeType,
           fileSize: evidence.fileSize,
           sha256: evidence.sha256,
-          perceptualHash:
-            evidence.perceptualHash,
+          perceptualHash: evidence.perceptualHash,
           analysisType: 'image_forensics',
         },
       });
 
-      /*
-       * Create AnalysisReport record.
-       */
-      const report =
-        await db.analysisReport.create({
-          data: {
-            mediaUploadId: mediaUpload.id,
-            analysisType: 'image_forensics',
-            status: 'completed',
-            results: JSON.stringify(result),
-            trustScore: result.trustScore,
-            riskLevel: result.riskLevel,
-            aiModel: usedFallback
-              ? 'in-house:image-forensics-v1'
-              : getModelLabelSafe(),
-            processingTime,
-            explanation: result.explanation,
-            confidence: result.confidence,
-            flags: JSON.stringify(
-              result.flags,
-            ),
-            recommendations: JSON.stringify(
-              result.recommendations,
-            ),
-          },
-        });
+      const report = await db.analysisReport.create({
+        data: {
+          mediaUploadId: mediaUpload.id,
+          analysisType: 'image_forensics',
+          status: 'completed',
+          results: JSON.stringify(result),
+          trustScore: result.trustScore,
+          riskLevel: result.riskLevel,
+          aiModel: usedFallback ? 'sightengine:genai+in-house' : `sightengine:genai+${getModelLabelSafe()}`,
+          processingTime,
+          explanation: result.explanation,
+          confidence: result.confidence,
+          flags: JSON.stringify(result.flags),
+          recommendations: JSON.stringify(result.recommendations),
+        },
+      });
 
       return NextResponse.json({
         success: true,

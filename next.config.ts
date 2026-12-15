@@ -11,6 +11,11 @@ const nextConfig: NextConfig = {
   output: "standalone",
   poweredByHeader: false,
   reactStrictMode: true,
+
+  experimental: {
+    proxyClientMaxBodySize: '110mb',
+  },
+
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },
