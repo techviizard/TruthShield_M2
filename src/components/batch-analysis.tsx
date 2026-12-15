@@ -10,6 +10,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { Upload, FileImage, Video, X, CheckCircle2, AlertTriangle, Loader2, Play, Trash2, Shield, BarChart3, AlertCircle } from 'lucide-react'
 import { toast } from 'sonner'
 import { useAppConfig } from '@/hooks/use-app-config'
+import { captureVideoFrames, appendFramesToForm } from '@/lib/video-frames'
 
 type BatchFileStatus = 'pending' | 'analyzing' | 'complete' | 'failed'
 
@@ -186,6 +187,15 @@ export function BatchAnalysis() {
         const endpoint = batchFile.type === 'image' ? '/api/analyze/image' : '/api/analyze/video'
         const fieldName = batchFile.type === 'image' ? 'image' : 'video'
         formData.append(fieldName, batchFile.file)
+        
+        // Videos: also send a few still frames for the Sightengine check.
+        if (batchFile.type === 'video') {
+          try {
+            appendFramesToForm(formData, await captureVideoFrames(batchFile.file))
+          } catch {
+            // continue without frames
+          }
+        }
 
         // Simulate progress updates
         updateFile(batchFile.id, { progress: 30 })

@@ -14,7 +14,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import {
   Upload, Image as ImageIcon, Scan, AlertTriangle, CheckCircle,
   XCircle, FileSearch, Loader2, RotateCcw, Camera, MapPin,
-  Monitor, Layers, Shield,
+  Monitor, Layers, Shield,Copy, Check, ShieldAlert
 } from 'lucide-react'
 import { ExportButton } from '@/components/export-button'
 import { toast } from 'sonner'
@@ -35,21 +35,70 @@ export function ImageForensicsTab() {
   const maxImageMB = cfg?.limits.maxImageUploadMB ?? 20
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [isDragging, setIsDragging] = useState(false)
+  const LENS_FILTERS = {
+    normal: { label: 'Normal', css: 'none' },
+    contrast: { label: '2x Contrast', css: 'contrast(200%) brightness(105%)' },
+    invert: { label: 'Invert', css: 'invert(100%)' },
+    grayscale: { label: 'Grayscale', css: 'grayscale(100%) contrast(150%)' },
+  } as const
+  const [lensFilter, setLensFilter] = useState<keyof typeof LENS_FILTERS>('normal')
   const fileInputRef = useRef<HTMLInputElement>(null)
   const shownPreview = previewUrl ?? imageResult?.previewUrl ?? null
+const [copiedBrief, setCopiedBrief] = useState(false)
 
+  const handleCopyBrief = useCallback(async () => {
+    if (!imageResult) return
+    const score = imageResult.trustScore
+    const verdict =
+      score >= 80
+        ? 'VERIFIED — Authentic Image'
+        : score <= 30
+          ? 'DO NOT TRUST — Likely AI-Generated or Manipulated'
+          : 'CAUTION — Signs of Editing or Recompression'
+
+    const generatorItem = imageResult.manipulationIndicators.find((ind) =>
+      ind.type.startsWith('Source Generator:')
+    )
+    const topFindings =
+      imageResult.forensicFindings.length > 0
+        ? imageResult.forensicFindings.slice(0, 3).map((f) => `- ${f}`).join('\n')
+        : '- No critical anomalies flagged'
+
+    const brief = [
+      'TRUTHSHIELD IMAGE FORENSICS BRIEF',
+      `Verdict: ${verdict}`,
+      `Trust Score: ${score}/100 | AI Likelihood: ${imageResult.aiGeneratedLikelihood}%`,
+      ...(generatorItem
+        ? [
+            `Attributed Generator: ${generatorItem.type.replace('Source Generator: ', '')} (${generatorItem.confidence}%)`,
+          ]
+        : []),
+      'Key Findings:',
+      topFindings,
+      `Generated: ${new Date().toLocaleString()}`,
+    ].join('\n')
+
+    try {
+      await navigator.clipboard.writeText(brief)
+      setCopiedBrief(true)
+      toast.success('Incident brief copied to clipboard!')
+      setTimeout(() => setCopiedBrief(false), 2500)
+    } catch {
+      toast.error('Could not copy to clipboard')
+    }
+  }, [imageResult])
 
   const handleFile = useCallback((file: File) => {
-    // 1. File type check
+    // 1. File type & extension check (strictly JPG, PNG, WebP only)
     const validTypes = ['image/jpeg', 'image/png', 'image/webp']
-    if (!validTypes.includes(file.type)) {
+    const validExt = /\.(jpg|jpeg|png|webp)$/i.test(file.name)
+    if (!validTypes.includes(file.type) || !validExt) {
       toast.error('Unsupported file type', {
         description: 'Please upload a JPG, PNG or WebP image.',
       })
       if (fileInputRef.current) fileInputRef.current.value = ''
       return
     }
-
     // 2. File size check (limit comes from the app config, 20MB by default)
     if (file.size > maxImageMB * 1024 * 1024) {
       toast.error(`File too large. Maximum size is ${maxImageMB}MB`, {
@@ -89,6 +138,7 @@ export function ImageForensicsTab() {
   const handleReset = () => {
     resetImageResult()
     setPreviewUrl(null)
+    setLensFilter('normal')
     if (fileInputRef.current) fileInputRef.current.value = ''
   }
 
@@ -138,7 +188,7 @@ export function ImageForensicsTab() {
             {shownPreview && (
               <div className="flex flex-col sm:flex-row items-start gap-4">
                 <div className="relative w-full sm:w-64 h-48 rounded-lg overflow-hidden border">
-                  <img src={shownPreview} alt="Preview" className="w-full h-full object-cover" />
+                  <img src={shownPreview} alt="Preview" style={{ filter: LENS_FILTERS[lensFilter].css }}  className="w-full h-full object-cover transition-all duration-200" />
                   {imageLoading && (
                     <>
                       {/* Scan-line overlay */}
@@ -164,12 +214,92 @@ export function ImageForensicsTab() {
                     <RotateCcw className="h-4 w-4 mr-2" />
                     Clear & Upload New
                   </Button>
+                  <div className="pt-1">
+              <p className="text-[11px] font-medium text-muted-foreground mb-1.5 flex items-center gap-1">
+                <Layers className="h-3 w-3" /> Forensic Lens
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {(Object.keys(LENS_FILTERS) as Array<keyof typeof LENS_FILTERS>).map((key) => (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => setLensFilter(key)}
+                    className={`px-2.5 py-1 text-xs font-medium rounded-md border transition-colors ${
+                      lensFilter === key
+                        ? 'bg-primary text-primary-foreground border-primary'
+                        : 'bg-background text-muted-foreground hover:text-foreground border-border'
+                    }`}
+                  >
+                    {LENS_FILTERS[key].label}
+                  </button>
+                ))}
+              </div>
+            </div>
                 </div>
               </div>
             )}
           </CardContent>
         </Card>
       </motion.div>
+
+{/* Verdict Banner & 1-Click Incident Brief */}
+      {imageResult && !imageLoading && (() => {
+        const score = imageResult.trustScore
+        const isAuthentic = score >= 80
+        const isCritical = score <= 30
+        const bannerStyle = isAuthentic
+          ? 'bg-green-500/10 border-green-500/30 text-green-600 dark:text-green-400'
+          : isCritical
+            ? 'bg-red-500/10 border-red-500/30 text-red-600 dark:text-red-400'
+            : 'bg-orange-500/10 border-orange-500/30 text-orange-600 dark:text-orange-400'
+        const verdictTitle = isAuthentic
+          ? 'VERIFIED — Authentic Signal'
+          : isCritical
+            ? 'DO NOT TRUST — Synthetic or Manipulated Media'
+            : 'CAUTION — Editing or Heavy Recompression Detected'
+
+        return (
+          <motion.div
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border p-4 ${bannerStyle}`}
+          >
+            <div className="flex items-start sm:items-center gap-3">
+              {isAuthentic ? (
+                <CheckCircle className="h-5 w-5 shrink-0" />
+              ) : isCritical ? (
+                <ShieldAlert className="h-5 w-5 shrink-0" />
+              ) : (
+                <AlertTriangle className="h-5 w-5 shrink-0" />
+              )}
+              <div>
+                <p className="text-sm font-semibold tracking-wide">{verdictTitle}</p>
+                <p className="text-xs opacity-90">
+                  Trust Score: {score}/100 · AI Likelihood: {imageResult.aiGeneratedLikelihood}%
+                </p>
+              </div>
+            </div>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={handleCopyBrief}
+              className="shrink-0 bg-background/80 hover:bg-background"
+            >
+              {copiedBrief ? (
+                <>
+                  <Check className="h-4 w-4 mr-2 text-green-500" />
+                  Copied Brief
+                </>
+              ) : (
+                <>
+                  <Copy className="h-4 w-4 mr-2" />
+                  Copy Incident Brief
+                </>
+              )}
+            </Button>
+          </motion.div>
+        )
+      })()}
 
       {/* Loading State */}
       {imageLoading && (
