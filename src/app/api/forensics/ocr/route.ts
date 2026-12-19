@@ -4,15 +4,46 @@ import { db } from '@/lib/db'
 import { recordAudit, clientIp } from '@/lib/engines/audit-logger'
 import { fingerprint } from '@/lib/engines/integrity'
 
+const MAX_BYTES = 20 * 1024 * 1024 // 20 MB
+
+// Check the real file signature, not just the name/MIME the browser claims.
+function isSupportedImage(b: Buffer): boolean {
+  if (b.length < 12) return false
+  const png = b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47
+  const jpg = b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff
+  const webp = b.toString('ascii', 0, 4) === 'RIFF' && b.toString('ascii', 8, 12) === 'WEBP'
+  const tiff =
+    (b[0] === 0x49 && b[1] === 0x49 && b[2] === 0x2a && b[3] === 0x00) ||
+    (b[0] === 0x4d && b[1] === 0x4d && b[2] === 0x00 && b[3] === 0x2a)
+  return png || jpg || webp || tiff
+}
+
 export async function POST(req: NextRequest) {
   const start = Date.now()
   try {
     const formData = await req.formData()
     const file = formData.get('image') as File | null
+    const selectedLanguage = String(formData.get('language') || 'auto')
     if (!file) return NextResponse.json({ error: 'image field required' }, { status: 400 })
-    const buf = Buffer.from(await file.arrayBuffer())
+    if (file.size > MAX_BYTES) {
+      return NextResponse.json(
+        { success: false, error: 'Image is too large. Maximum allowed size is 20 MB.' },
+        { status: 413 }
+      )
+    }
+const buf = Buffer.from(await file.arrayBuffer())
+    if (!isSupportedImage(buf)) {
+      return NextResponse.json(
+        { success: false, error: 'Unsupported file. Please upload a PNG, JPG, JPEG, WebP or TIFF image.' },
+        { status: 415 }
+      )
+    }
 
-    const result = await runOcr(buf, file.type || 'image/png')
+const result = await runOcr(
+  buf,
+  file.type || 'image/png',
+  selectedLanguage
+)
     const processingTime = Date.now() - start
 
     const evidence = await fingerprint(buf, {

@@ -68,19 +68,39 @@ type ProcessingStep = 'idle' | 'preprocessing' | 'scriptDetection' | 'textExtrac
 
 // ─── Mock Data ──────────────────────────────────────────────────────────────
 
+
 const SUPPORTED_LANGUAGES = [
   { code: 'auto', label: 'Auto-detect', script: 'Multiple' },
   { code: 'en', label: 'English', script: 'Latin' },
   { code: 'hi', label: 'Hindi (Devanagari)', script: 'Devanagari' },
+  { code: 'ta', label: 'Tamil', script: 'Tamil' },
+  { code: 'mr', label: 'Marathi', script: 'Devanagari' },
   { code: 'te', label: 'Telugu', script: 'Telugu' },
+  { code: 'kn', label: 'Kannada', script: 'Kannada' },
+  { code: 'ml', label: 'Malayalam', script: 'Malayalam' },
+  { code: 'bn', label: 'Bengali', script: 'Bengali' },
+  { code: 'gu', label: 'Gujarati', script: 'Gujarati' },
+  { code: 'ur', label: 'Urdu', script: 'Arabic' },
 ]
 
 const LANGUAGE_BADGES = [
   'English',
   'Hindi (Devanagari)',
+  'Tamil',
+  'Marathi',
   'Telugu',
+  'Kannada',
+  'Malayalam',
+  'Bengali',
+  'Gujarati',
+  'Urdu',
 ]
 
+// Upload rules (the server enforces the same rules)
+const MAX_IMAGE_MB = 20
+const MAX_IMAGE_BYTES = MAX_IMAGE_MB * 1024 * 1024
+const ALLOWED_MIME = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/tiff']
+const ALLOWED_EXT = ['png', 'jpg', 'jpeg', 'webp', 'tif', 'tiff']
 
 
 // ─── Helper Components ──────────────────────────────────────────────────────
@@ -201,9 +221,18 @@ export function OcrScannerTab() {
 
   // File handling
   const handleFile = useCallback((file: File) => {
-    const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/tiff']
-    if (!allowed.includes(file.type)) {
-      toast.error('Unsupported file. Use PNG, JPG, JPEG, WebP or TIFF')
+    const ext = file.name.split('.').pop()?.toLowerCase() ?? ''
+    const typeOk = file.type ? ALLOWED_MIME.includes(file.type) : true
+    if (!typeOk || !ALLOWED_EXT.includes(ext)) {
+      toast.error(
+        `"${file.name}" is not supported. Please upload a PNG, JPG, JPEG, WebP or TIFF image.`
+      )
+      return
+    }
+    if (file.size > MAX_IMAGE_BYTES) {
+      toast.error(
+        `Image is too large (${(file.size / 1024 / 1024).toFixed(1)} MB). Maximum allowed size is ${MAX_IMAGE_MB} MB.`
+      )
       return
     }
     const url = URL.createObjectURL(file)
@@ -255,6 +284,11 @@ export function OcrScannerTab() {
   }
   setIsTranslating(true)
   try {
+
+    console.log('TRANSLATION LANGUAGE CODE:', ocrResult.languageCode)
+console.log('OCR DETECTED LANGUAGE:', ocrResult.detectedLanguage)
+console.log('SELECTED LANGUAGE:', selectedLanguage)
+
     const res = await fetch('/api/forensics/ocr/translate', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -281,7 +315,8 @@ export function OcrScannerTab() {
 
   try {
     const fd = new FormData()
-    fd.append('image', uploadedFile)
+fd.append('image', uploadedFile)
+fd.append('language', selectedLanguage)
 
     setProcessingStep('textExtraction')
 
@@ -298,23 +333,46 @@ export function OcrScannerTab() {
 
     setProcessingStep('analysis')
 
-    const scripts = (j.detectedScripts ?? []) as {
-      code: string
-      label: string
-    }[]
+   
+const scripts = (j.detectedScripts ?? []) as {
+  code: string
+  label: string
+}[]
 
-    const langLabel =
-      scripts[0]?.label ?? j.language ?? 'Unknown'
+const extractedText = j.text || ''
 
-    const extractedText = j.text || ''
+console.log('SELECTED LANGUAGE:', selectedLanguage)
+console.log('API LANGUAGE:', j.language)
+console.log(
+  'LANGUAGE LABEL:',
+  SUPPORTED_LANGUAGES.find(
+    (language) => language.code === selectedLanguage
+  )?.label
+)
+console.log('DETECTED SCRIPTS:', JSON.stringify(scripts))
+console.log('EXTRACTED TEXT:', extractedText)
 
-    let threatAnalysis = {
-      fakeNewsIndicators: [] as string[],
-      propagandaTechniques: [] as string[],
-      sentiment: 'Neutral',
-      trustScore: 50,
-      flaggedKeywords: [] as string[],
-    }
+const langLabel =
+  selectedLanguage !== 'auto'
+    ? SUPPORTED_LANGUAGES.find(
+        (language) => language.code === selectedLanguage
+      )?.label ?? 'Unknown'
+    : j.language === 'mixed'
+      ? 'Mixed'
+      : SUPPORTED_LANGUAGES.find((language) => language.code === j.language)?.label ??
+        (scripts.length === 1
+          ? scripts[0].label
+          : scripts.length > 1
+            ? 'Mixed'
+            : 'Unknown')
+
+let threatAnalysis = {
+  fakeNewsIndicators: [] as string[],
+  propagandaTechniques: [] as string[],
+  sentiment: 'Neutral',
+  trustScore: 50,
+  flaggedKeywords: [] as string[],
+}
 
     // Analyze the OCR text
     if (extractedText.trim()) {
@@ -384,7 +442,10 @@ export function OcrScannerTab() {
     setOcrResult({
       extractedText,
       detectedLanguage: langLabel,
-      languageCode: j.language ?? 'auto',
+      languageCode:
+  selectedLanguage !== 'auto'
+    ? selectedLanguage
+    : j.language ?? 'auto',
       confidence:
         typeof j.confidence === 'number'
           ? j.confidence
@@ -428,7 +489,7 @@ export function OcrScannerTab() {
   } finally {
     setIsProcessing(false)
   }
-}, [uploadedFile])
+}, [uploadedFile, selectedLanguage])
 
   // OCR always runs through the real engine; a file is required.
   const runDemo = useCallback(() => {
@@ -458,6 +519,7 @@ export function OcrScannerTab() {
   const handleFileInput = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
     if (file) handleFile(file)
+    e.target.value = '' // lets the user re-pick the same file after an error
   }, [handleFile])
 
   const handleUrlSubmit = useCallback(async () => {
@@ -587,7 +649,7 @@ export function OcrScannerTab() {
                   OCR Scanner
                 </CardTitle>
                 <CardDescription className="mt-1">
-                  Extract and analyze text from images with English, Hindi and Telugu
+                  Extract, analyze &amp; translate text from images
                 </CardDescription>
               </div>
               <Button
@@ -657,7 +719,7 @@ export function OcrScannerTab() {
               <Upload className="h-10 w-10 mx-auto text-muted-foreground mb-3" />
               <p className="text-sm font-medium">Drag & drop an image here, or click to browse</p>
               <p className="text-xs text-muted-foreground mt-1">
-                Supported: PNG, JPG, JPEG, WebP, TIFF
+                Supported: PNG, JPG, JPEG, WebP, TIFF · Max size: {MAX_IMAGE_MB} MB
               </p>
             </div>
 
