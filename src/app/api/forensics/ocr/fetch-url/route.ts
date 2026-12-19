@@ -2,8 +2,8 @@ import { NextRequest, NextResponse } from 'next/server'
 import dns from 'node:dns/promises'
 import net from 'node:net'
 
-const ALLOWED = ['image/png', 'image/jpeg', 'image/webp', 'image/tiff']
-const MAX_BYTES = 10 * 1024 * 1024
+const ALLOWED = ['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/tiff']
+const MAX_BYTES = 20 * 1024 * 1024
 
 function isPrivateIp(ip: string): boolean {
   if (net.isIPv4(ip)) {
@@ -40,7 +40,7 @@ export async function POST(request: NextRequest) {
     }
     const type = (res.headers.get('content-type') ?? '').split(';')[0].trim()
     if (!ALLOWED.includes(type)) {
-      return NextResponse.json({ error: 'URL is not a PNG, JPG, WebP or TIFF image' }, { status: 415 })
+      return NextResponse.json({ error: 'URL is not a supported image. Use PNG, JPG, JPEG, WebP or TIFF.' }, { status: 415 })
     }
     const reader = res.body?.getReader()
     if (!reader) return NextResponse.json({ error: 'Empty response' }, { status: 502 })
@@ -52,7 +52,7 @@ export async function POST(request: NextRequest) {
       size += value.length
       if (size > MAX_BYTES) {
         await reader.cancel()
-        return NextResponse.json({ error: 'Image is larger than 10 MB' }, { status: 413 })
+        return NextResponse.json({ error: 'Image is larger than 20 MB' }, { status: 413 })
       }
       chunks.push(value)
     }

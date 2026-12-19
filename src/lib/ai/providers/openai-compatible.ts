@@ -41,7 +41,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
 async chat(messages: ChatMessage[], opts?: ChatOptions): Promise<string> {
   try {
     // 1. Grab the OpenRouter URL from your .env file
-    const baseUrl = process.env.AI_BASE_URL || "https://openrouter.ai/api/v1";
+    const baseUrl = this.cfg.baseUrl || process.env.AI_BASE_URL || "https://openrouter.ai/api/v1";
     const exactUrl = baseUrl.endsWith('/') ? `${baseUrl}chat/completions` : `${baseUrl}/chat/completions`;
 
     // 2. Make a direct raw fetch request to OpenRouter
@@ -49,12 +49,12 @@ async chat(messages: ChatMessage[], opts?: ChatOptions): Promise<string> {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${process.env.AI_API_KEY}`,
+        "Authorization": `Bearer ${this.cfg.apiKey}`,
         "HTTP-Referer": "http://localhost:3000",
         "X-Title": "TruthShield"
       },
     body: JSON.stringify({
-  model: opts?.model || process.env.AI_MODEL || "openrouter/free",
+  model: opts?.model || this.cfg.model,
   messages: messages.map((message) => ({
     ...message,
     content: Array.isArray(message.content)
