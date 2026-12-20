@@ -16,28 +16,183 @@
 
 ## Prerequisites
 
-- **Node.js 20+** and **npm** (this project migrated off Bun - use npm).
-- An API key for your chosen AI provider (or a local model via Ollama / LM Studio).
+- **Node.js 20+** and **npm** (this project uses npm, not Bun).
+- An API key for the AI provider of your choice (or a local model via Ollama / LM Studio).
+- Accounts and API keys for **Sightengine** and **Tavily** (see Step 3).
 
-## Installation
+---
+
+## Setup
+
+### Step 1 - Install dependencies
 
 ```bash
-# 1. Install dependencies (runs `prisma generate` automatically)
 npm install
-
-# 2. Configure environment
-cp .env.example .env.local
-#   → edit .env.local: set DATABASE_URL and your AI_PROVIDER + AI_API_KEY
-
-# 3. Create the database schema and seed the demo account + demo corpus
-npm run setup          # = prisma generate + db push + db seed
 ```
 
-`npm run db:seed` alone re-seeds. It creates the demo analyst account from
-`DEMO_USER_EMAIL` / `DEMO_USER_PASSWORD` / `DEMO_USER_NAME` and (when
-`DEMO_SEED_SAMPLE_DATA=true`) a realistic corpus of analyses, alerts, investigations,
-watchlist items, community reports, workflow rules and audit entries, so every dashboard
-widget renders real database rows.
+This also runs `prisma generate` automatically.
+
+### Step 2 - Create your environment file
+
+```bash
+cp .env.example .env.local        # Windows: copy .env.example .env.local
+```
+
+All values below go into **`.env.local`**, except the database line in Step 5, which goes in `.env`. Never commit these files, and never share them.
+After any change to it, restart the app.
+
+### Step 3 - Add the 3 services
+
+TruthShield uses three external services. Add the keys for each one in `.env.local`.
+
+#### 3.1 AI provider (your choice)
+
+Pick any one provider and set these variables:
+
+```env
+# openai | anthropic | kimi | qwen | ollama | lmstudio | custom
+AI_PROVIDER=
+AI_API_KEY=
+# Optional for the built-in providers, required for "custom"
+AI_BASE_URL=
+AI_MODEL=
+AI_VISION_MODEL=
+```
+
+- `AI_MODEL` is used for text analysis, fact-check and translation.
+- `AI_VISION_MODEL` is used for OCR and image/video analysis, so it **must be a model that can read images**.
+- Local models (`ollama`, `lmstudio`) need no real API key. Example:
+
+  ```env
+  AI_PROVIDER=ollama
+  AI_MODEL=llama3.1
+  AI_VISION_MODEL=llava
+  ```
+
+- For text-only models, set `AI_VISION_ENABLED=false`.
+
+#### 3.2 Sightengine (AI-generated image & video detection)
+
+Create an account at [sightengine.com](https://sightengine.com) and copy your API user and secret:
+
+```env
+SIGHTENGINE_API_USER=
+SIGHTENGINE_API_SECRET=
+```
+
+#### 3.3 Tavily (live web search - Fact Check)
+
+Create an account at [tavily.com](https://tavily.com) and copy your API key:
+
+```env
+SEARCH_PROVIDER=tavily
+SEARCH_API_KEY=
+SEARCH_MAX_RESULTS=10
+```
+
+Tavily powers live sources for **Fact Check** and **Reverse Search**. Without it, Fact Check can only answer
+from the AI model's own knowledge, which may be out of date for recent events.
+
+### Step 4 - Add the login details
+
+The login page is protected by an administrator account that you set **manually** in `.env.local`:
+
+```env
+ADMIN_EMAIL=you@example.com
+ADMIN_PASSWORD=
+AUTH_SECRET=
+```
+
+| Variable | Rule |
+|----------|------|
+| `ADMIN_EMAIL` | The email used to sign in |
+| `ADMIN_PASSWORD` | A strong, unique password of **at least 16 characters** |
+| `AUTH_SECRET` | A random secret of **at least 32 characters**, used to sign sessions |
+
+Generate `AUTH_SECRET` with either One command:
+
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"
+
+openssl rand -base64 48
+```
+
+If any of these are missing or too short, sign-in is disabled and the login page shows
+"Sign-in is currently unavailable."
+
+### Step 5 - Set up the database
+
+TruthShield uses **Prisma**. SQLite is the default and needs no extra software.
+
+> **Important:** the Prisma command line (`npm run db:push`) reads `DATABASE_URL` from a plain **`.env`**
+> file, **not** from `.env.local`. So the database line goes in `.env`.
+
+**Option A - SQLite (default)**
+
+**5.1 Make sure the `db` folder exists**
+
+SQLite can create the database file itself, but not a missing parent folder. If the folder is missing, the app
+fails with: `Error code 14: Unable to open the database file`.
+
+```bash
+mkdir prisma/db          # Windows: mkdir prisma\db
+```
+
+**5.2 Create a plain `.env` file with just the database line**
+
+In the project root (next to `package.json`), create a file named `.env` containing only:
+
+```env
+DATABASE_URL="file:./db/custom.db"
+```
+
+Or from the terminal: `echo DATABASE_URL="file:./db/custom.db" > .env`
+(on Windows, use Command Prompt or a text editor; Windows PowerShell can save the file in the wrong encoding).
+
+**5.3 Create the tables**
+
+```bash
+npm run db:push
+```
+
+This creates the SQLite file and all tables from `prisma/schema.prisma`.
+
+**Option B - PostgreSQL (recommended for production)**
+
+1. Create an empty database, for example `truthshield`.
+2. Open `prisma/schema.prisma` and change the datasource provider from `sqlite` to `postgresql`.
+3. Put the connection string in `.env` (same plain file as above):
+
+   ```env
+   DATABASE_URL="postgresql://USER:PASSWORD@HOST:5432/truthshield"
+   ```
+
+4. Create the tables:
+
+   ```bash
+   npm run db:push
+   ```
+
+   Once you are on Postgres you can use `npm run db:migrate` to manage migrations.
+
+Useful database commands:
+
+```bash
+npm run db:push       # apply schema.prisma to the database
+npm run db:generate   # regenerate the Prisma client
+npm run db:migrate    # create a migration (Postgres)
+npm run db:reset      # wipe and recreate the database (deletes all data)
+```
+
+### Step 6 - Run the app
+
+```bash
+npm run dev
+```
+
+Open [http://localhost:3000](http://localhost:3000) and sign in with the `ADMIN_EMAIL` and `ADMIN_PASSWORD` from Step 4.
+
+---
 
 ## Configuration
 
@@ -47,7 +202,6 @@ only module that reads `process.env`. It covers:
 
 - third-party API credentials (web-search providers)
 - AI service credentials, provider presets and model selection
-- demo/test account credentials (used by the seed script)
 - environment-specific settings (app URL, port, database, log level)
 - operational parameters (upload limits, page sizes, dashboard refresh/poll intervals, clustering thresholds)
 - feature flags
@@ -58,31 +212,30 @@ Two exports: `appConfig` (full, server-only - contains secrets) and `publicConfi
 `GET /api` reports whether each integration is actually wired (database reachable, AI key present,
 search enabled) - use it as a deployment smoke check.
 
-Copy `.env.example` → `.env.local` and edit; no code changes are needed for any supported setup.
-The essentials:
+Summary of the main variables:
 
 | Variable | Purpose |
 |----------|---------|
-| `DATABASE_URL` | Prisma DB connection (SQLite file by default) |
+| `DATABASE_URL` | Prisma DB connection (SQLite file by default). Set in `.env` |
 | `AI_PROVIDER` | `openai` \| `anthropic` \| `kimi` \| `qwen` \| `ollama` \| `lmstudio` \| `custom` |
 | `AI_API_KEY` | Key for the selected provider (not needed for local models) |
-| `AI_BASE_URL` | Optional endpoint override (required for `custom`) |
-| `AI_MODEL` / `AI_VISION_MODEL` | Optional model overrides |
-| `SEARCH_PROVIDER` / `SEARCH_API_KEY` | Optional web search (`tavily`/`brave`) for fact-check |
-| `DEMO_USER_EMAIL` / `DEMO_USER_PASSWORD` / `DEMO_USER_NAME` | Demo/test account created by the seed script |
+| `AI_BASE_URL` | Endpoint override (required for `custom`) |
+| `AI_MODEL` / `AI_VISION_MODEL` | Text model / image-capable model |
+| `SIGHTENGINE_API_USER` / `SIGHTENGINE_API_SECRET` | AI-generated image detection |
+| `SEARCH_PROVIDER` / `SEARCH_API_KEY` | Web search (`tavily`) for Fact Check and Reverse Search |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` / `AUTH_SECRET` | Login credentials and session secret |
 | `MAX_*_UPLOAD_MB`, `*_PAGE_SIZE`, `DASHBOARD_*` | Limits, page sizes and dashboard refresh behaviour |
 | `FEATURE_*` | Feature flags (community reports, watchlist scanning, audit log, workflows) |
 
 **Switching AI providers requires no code changes** - just change `.env.local`. See [handover/00-architecture/08-ai-provider-layer.md](handover/00-architecture/08-ai-provider-layer.md).
 
-### Run fully local (no cloud key)
+## OCR Scanner
 
-```env
-AI_PROVIDER=ollama
-AI_MODEL=llama3.1
-AI_VISION_MODEL=llava
-```
-(Start Ollama with those models pulled; no `AI_API_KEY` needed.)
+- Extracts, analyzes and translates text from images.
+- **Languages:** English, Hindi (Devanagari), Tamil, Marathi, Telugu, Kannada, Malayalam, Bengali, Gujarati, Urdu.
+- **Accepted files:** PNG, JPG, JPEG, WebP, TIFF - **maximum 20 MB**. Other file types are rejected with an error message.
+- **Engine:** the image is read by `AI_VISION_MODEL`. If the AI service is unavailable, the scanner falls back to the built-in Tesseract engine.
+- Choosing Hindi or Marathi in the language dropdown always overrides automatic detection (both use the Devanagari script).
 
 ## Development workflow
 
@@ -90,14 +243,6 @@ AI_VISION_MODEL=llava
 npm run dev          # start dev server at http://localhost:3000
 npm run lint         # eslint
 npm run typecheck    # tsc --noEmit (see Known issues below)
-```
-
-Database helpers:
-
-```bash
-npm run db:push      # apply schema.prisma to the DB
-npm run db:generate  # regenerate the Prisma client
-npm run db:migrate   # create a migration (once on Postgres)
 ```
 
 ## Build & deployment
@@ -117,7 +262,7 @@ src/
   components/     UI: tabs/ (28 feature tabs), ui/ (primitives)
   lib/
     ai/           provider-agnostic AI layer (config + adapters + helpers)
-    engines/      analysis engines (forensics, OCR, TF-IDF, DSP, …)
+    engines/      analysis engines (forensics, OCR, TF-IDF, DSP, ...)
     store.ts      Zustand global state
     db.ts         Prisma client
   config/         app.config.ts (single source of truth) + source-domains registry
@@ -133,7 +278,7 @@ The production build passes, but `next.config.ts` currently sets `typescript.ign
 ## Documentation
 
 - [`handover/`](handover/README.md) - architecture, per-component docs, engines, APIs, tabs, operations, and the enterprise roadmap.
-- [`handover/04-operations/05-security.md`](handover/04-operations/05-security.md) - **read before deploying** (no auth yet, etc.).
+- [`handover/04-operations/05-security.md`](handover/04-operations/05-security.md) - **read before deploying**.
 
 ## Contact
 
@@ -142,4 +287,3 @@ CyArt - [inquiry@cyart.io](mailto:inquiry@cyart.io)
 ## License
 
 Proprietary © CyArt. Internal handover - add a license before external distribution.
-# TruthShield_Internal_M2
