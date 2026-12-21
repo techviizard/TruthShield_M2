@@ -12,7 +12,7 @@ import { VideoFrameAnalysis } from '@/components/video-frame-analysis'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
   Video, Upload, Play, AlertTriangle, CheckCircle, Loader2,
-  RotateCcw, Scan, Users, Clock, Volume2, Shield, XCircle,
+  RotateCcw, Scan, Users, Volume2, Shield, XCircle,
 } from 'lucide-react'
 import { ExportButton } from '@/components/export-button'
 
@@ -222,7 +222,7 @@ const handleAnalyzeClick = () => { if (videoFile) analyzeVideo(videoFile) }
         {videoResult && !videoLoading && (
           <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="space-y-6">
             {/* Top Row */}
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
               {/* Deepfake Probability */}
               <Card className="flex flex-col items-center justify-center p-6">
                 <span className="text-sm text-muted-foreground mb-2">Deepfake Probability</span>
@@ -239,26 +239,19 @@ const handleAnalyzeClick = () => { if (videoFile) analyzeVideo(videoFile) }
                 </Badge>
               </Card>
 
-              {/* Temporal Consistency - Progress Ring */}
-              <Card className="flex flex-col items-center justify-center p-6">
-                <Clock className="h-5 w-5 text-blue-500 mb-2" />
-                <span className="text-sm text-muted-foreground mb-1">Temporal Consistency</span>
-                <ProgressRing
-                  value={videoResult.temporalConsistency * 100}
-                  size={80}
-                  color={videoResult.temporalConsistency < 0.7 ? '#ef4444' : '#3b82f6'}
-                />
-              </Card>
-
               {/* Audio Authenticity - Progress Ring, backed by real audio DSP */}
               <Card className="flex flex-col items-center justify-center p-6">
                 <Volume2 className="h-5 w-5 text-purple-500 mb-2" />
                 <span className="text-sm text-muted-foreground mb-1">Audio Authenticity</span>
-                <ProgressRing
-                  value={videoResult.audioVisualSync * 100}
-                  size={80}
-                  color={videoResult.audioVisualSync < 0.75 ? '#f97316' : '#a855f7'}
-                />
+                {videoResult.audioAnalysis.available ? (
+                  <ProgressRing
+                    value={videoResult.audioVisualSync * 100}
+                    size={80}
+                    color={videoResult.audioVisualSync < 0.75 ? '#f97316' : '#a855f7'}
+                  />
+                ) : (
+                  <span className="text-xl font-bold">N/A</span>
+                )}
                 <p className="text-[10px] text-muted-foreground/70 italic mt-1 text-center">
                   {videoResult.audioAnalysis.available ? 'From real audio signal analysis' : 'No audio track detected'}
                 </p>
@@ -268,7 +261,11 @@ const handleAnalyzeClick = () => { if (videoFile) analyzeVideo(videoFile) }
               <Card className="flex flex-col items-center justify-center p-6">
                 <Scan className="h-6 w-6 text-zinc-500 mb-2" />
                 <span className="text-sm text-muted-foreground mb-1">Frame Analysis</span>
-                <span className="text-xl font-bold">{videoResult.frameAnalysis.flaggedFrames}/{videoResult.frameAnalysis.totalFrames}</span>
+                <span className="text-xl font-bold">
+                  {videoResult.frameAnalysis
+                    ? `${videoResult.frameAnalysis.flaggedFrames}/${videoResult.frameAnalysis.totalFrames}`
+                    : 'N/A'}
+                </span>
                 <span className="text-xs text-muted-foreground">flagged frames</span>
               </Card>
             </div>
@@ -284,26 +281,23 @@ const handleAnalyzeClick = () => { if (videoFile) analyzeVideo(videoFile) }
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  <div>
-                    <div className="flex justify-between text-sm mb-1">
-                      <span className="text-muted-foreground">Total Frames Analyzed</span>
-                      <span className="font-medium">{videoResult.frameAnalysis.totalFrames}</span>
-                    </div>
-                  </div>
-                  <div>
-                    <div className="flex justify-between text-sm mb-1">
-                      <span className="text-muted-foreground">Flagged Frames</span>
-                      <span className="font-medium text-red-500">{videoResult.frameAnalysis.flaggedFrames}</span>
-                    </div>
-                    <Progress value={(videoResult.frameAnalysis.flaggedFrames / videoResult.frameAnalysis.totalFrames) * 100} className="h-2" />
-                  </div>
-                  <div>
-                    <div className="flex justify-between text-sm mb-1">
-                      <span className="text-muted-foreground">Consistency Score</span>
-                      <span className="font-medium">{(videoResult.frameAnalysis.consistency * 100).toFixed(1)}%</span>
-                    </div>
-                    <Progress value={videoResult.frameAnalysis.consistency * 100} className="h-2" />
-                  </div>
+                  {videoResult.frameAnalysis ? (
+                    <>
+                      <div className="flex justify-between text-sm">
+                        <span className="text-muted-foreground">Total Frames Analyzed</span>
+                        <span className="font-medium">{videoResult.frameAnalysis.totalFrames}</span>
+                      </div>
+                      <div>
+                        <div className="flex justify-between text-sm mb-1">
+                          <span className="text-muted-foreground">Flagged Frames (score 50% or more)</span>
+                          <span className="font-medium text-red-500">{videoResult.frameAnalysis.flaggedFrames}</span>
+                        </div>
+                        <Progress value={(videoResult.frameAnalysis.flaggedFrames / videoResult.frameAnalysis.totalFrames) * 100} className="h-2" />
+                      </div>
+                    </>
+                  ) : (
+                    <p className="text-sm text-muted-foreground">No per-frame detector results for this video.</p>
+                  )}
                 </CardContent>
               </Card>
 
@@ -312,20 +306,24 @@ const handleAnalyzeClick = () => { if (videoFile) analyzeVideo(videoFile) }
                 <CardHeader className="pb-2">
                   <CardTitle className="text-base flex items-center gap-2">
                     <Users className="h-4 w-4 text-blue-500" />
-                    Face Analysis
+                    {videoResult.frameAnalysis ? 'Detector Findings' : 'Face Analysis'}
                   </CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-4">
-                  <div className="flex justify-between text-sm">
-                    <span className="text-muted-foreground">Faces Detected</span>
-                    <span className="font-medium">{videoResult.faceAnalysis.facesDetected}</span>
-                  </div>
-                  <div className="flex justify-between text-sm">
-                    <span className="text-muted-foreground">Detection Confidence</span>
-                    <span className="font-medium">{(videoResult.faceAnalysis.confidence * 100).toFixed(1)}%</span>
-                  </div>
+                  {videoResult.faceAnalysis.facesDetected !== null && (
+                    <div className="flex justify-between text-sm">
+                      <span className="text-muted-foreground">Faces Detected</span>
+                      <span className="font-medium">{videoResult.faceAnalysis.facesDetected}</span>
+                    </div>
+                  )}
+                  {videoResult.faceAnalysis.confidence !== null && (
+                    <div className="flex justify-between text-sm">
+                      <span className="text-muted-foreground">Detection Confidence</span>
+                      <span className="font-medium">{(videoResult.faceAnalysis.confidence * 100).toFixed(1)}%</span>
+                    </div>
+                  )}
                   <div>
-                    <span className="text-sm text-muted-foreground">AI's visual impression from sampled frames</span>
+                    <span className="text-sm text-muted-foreground">{videoResult.frameAnalysis ? 'Measured by Sightengine on sampled frames' : "AI's visual impression from sampled frames"}</span>
                     <div className="mt-2 space-y-2">
                       {videoResult.faceAnalysis.anomalies.map((anomaly, i) => (
                         <motion.div
@@ -354,17 +352,11 @@ const handleAnalyzeClick = () => { if (videoFile) analyzeVideo(videoFile) }
                 </CardTitle>
               </CardHeader>
               <CardContent>
-                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                   <div className="text-center p-4 rounded-lg gradient-border">
                     <span className="text-xs text-muted-foreground">Deepfake</span>
-                    <p className={`text-lg font-bold mt-1 ${videoResult.deepfakeProbability > 70 ? 'text-red-500' : 'text-yellow-500'}`}>
-                      {videoResult.deepfakeProbability > 70 ? 'Likely' : 'Possible'}
-                    </p>
-                  </div>
-                  <div className="text-center p-4 rounded-lg gradient-border">
-                    <span className="text-xs text-muted-foreground">Temporal</span>
-                    <p className={`text-lg font-bold mt-1 ${videoResult.temporalConsistency < 0.7 ? 'text-red-500' : 'text-green-500'}`}>
-                      {videoResult.temporalConsistency < 0.7 ? 'Inconsistent' : 'Consistent'}
+                    <p className={`text-lg font-bold mt-1 ${videoResult.deepfakeProbability > 70 ? 'text-red-500' : videoResult.deepfakeProbability > 40 ? 'text-yellow-500' : 'text-green-500'}`}>
+                      {videoResult.deepfakeProbability > 70 ? 'Likely' : videoResult.deepfakeProbability > 40 ? 'Possible' : 'Unlikely'}
                     </p>
                   </div>
                   <div className="text-center p-4 rounded-lg gradient-border">
