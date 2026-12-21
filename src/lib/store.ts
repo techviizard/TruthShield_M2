@@ -107,17 +107,13 @@ export interface ImageAnalysisResult {
 
 export interface VideoAnalysisResult {
   deepfakeProbability: number
-  frameAnalysis: {
-    totalFrames: number
-    flaggedFrames: number
-    consistency: number
-  }
+  /** Real per-frame detector results. null when Sightengine did not check any frames. */
+  frameAnalysis: { totalFrames: number; flaggedFrames: number } | null
   faceAnalysis: {
-    facesDetected: number
+    facesDetected: number | null
     anomalies: string[]
-    confidence: number
+    confidence: number | null
   }
-  temporalConsistency: number
   /** 0-1. Real audio-forensics trust score when the audio track was decodable, otherwise a neutral 0.5. */
   audioVisualSync: number
   /** Whether the number above is backed by real audio DSP, or unavailable because no audio track could be decoded. */
@@ -1068,29 +1064,30 @@ export const useAppStore = create<AppState>((set, get) => ({
           ? (details as Record<string, unknown>).deepfakeProbability as number
           : typeof analysis.trustScore === 'number' ? 100 - analysis.trustScore : 50
         const faceDetails = (details as Record<string, unknown>).faceAnalysis as Record<string, unknown> | undefined
+        const sightengine = (details as Record<string, unknown>).sightengine as
+          | { perFrame?: { aiPercent: number; deepfakePercent: number }[] }
+          | undefined
+        const perFrame = sightengine?.perFrame
         set({
           videoLoading: false,
           videoResult: {
             deepfakeProbability,
-            frameAnalysis: {
-              totalFrames: 300,
-              flaggedFrames: Math.round(deepfakeProbability * 3),
-              consistency: typeof analysis.confidence === 'number'
-                ? (analysis.confidence <= 1 ? analysis.confidence : analysis.confidence / 100)
-                : 0.5,
-            },
+            // A frame is flagged when either detector score is 50% or more.
+            frameAnalysis: perFrame?.length
+              ? {
+                  totalFrames: perFrame.length,
+                  flaggedFrames: perFrame.filter((f) => Math.max(f.aiPercent, f.deepfakePercent) >= 50).length,
+                }
+              : null,
             faceAnalysis: {
-              facesDetected: typeof faceDetails?.facesDetected === 'number' ? faceDetails.facesDetected : 1,
+              facesDetected: typeof faceDetails?.facesDetected === 'number' ? faceDetails.facesDetected : null,
               anomalies: Array.isArray(faceDetails?.manipulationIndicators)
                 ? (faceDetails!.manipulationIndicators as string[]).map(String)
-                : ['Inconsistent blink rate', 'Unnatural skin tone variation'],
+                : [],
               confidence: typeof faceDetails?.detectionConfidence === 'number'
                 ? Math.max(0, Math.min(1, (faceDetails.detectionConfidence as number) / 100))
-                : 0.5,
+                : null,
             },
-            temporalConsistency: typeof analysis.confidence === 'number'
-              ? (analysis.confidence <= 1 ? Math.min(1, analysis.confidence + 0.1) : Math.min(1, analysis.confidence / 100 + 0.1))
-              : 0.6,
             audioVisualSync: audioAuthenticity,
             audioAnalysis,
             riskAssessment: analysis.riskLevel || 'medium',
